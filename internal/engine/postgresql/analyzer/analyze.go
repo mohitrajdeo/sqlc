@@ -26,6 +26,7 @@ var debugDatabases = sqlcdebug.New("databases")
 type Analyzer struct {
 	db       config.Database
 	client   dbmanager.Client
+	poolMu   sync.Mutex
 	pool     *pgxpool.Pool
 	replacer *shfmt.Replacer
 	formats  sync.Map
@@ -195,10 +196,13 @@ func (a *Analyzer) Analyze(ctx context.Context, n ast.Node, query string, migrat
 		return e
 	}
 
-	if a.pool == nil {
+	a.poolMu.Lock()
+	pool := a.pool
+	if pool == nil {
 		var uri string
 		if a.db.Managed {
 			if a.client == nil {
+				a.poolMu.Unlock()
 				return nil, fmt.Errorf("client is nil")
 			}
 			edb, err := a.client.CreateDatabase(ctx, &dbmanager.CreateDatabaseRequest{
@@ -206,26 +210,32 @@ func (a *Analyzer) Analyze(ctx context.Context, n ast.Node, query string, migrat
 				Migrations: migrations,
 			})
 			if err != nil {
+				a.poolMu.Unlock()
 				return nil, err
 			}
 			uri = edb.Uri
 		} else if debugDatabases.Value() == "managed" {
+			a.poolMu.Unlock()
 			return nil, fmt.Errorf("database: connections disabled via SQLCDEBUG=databases=managed")
 		} else {
 			uri = a.replacer.Replace(a.db.URI)
 		}
 		conf, err := pgxpool.ParseConfig(uri)
 		if err != nil {
+			a.poolMu.Unlock()
 			return nil, err
 		}
-		pool, err := pgxpool.NewWithConfig(ctx, conf)
-		if err != nil {
-			return nil, err
+		var errPool error
+		pool, errPool = pgxpool.NewWithConfig(ctx, conf)
+		if errPool != nil {
+			a.poolMu.Unlock()
+			return nil, errPool
 		}
 		a.pool = pool
 	}
+	a.poolMu.Unlock()
 
-	c, err := a.pool.Acquire(ctx)
+	c, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -315,8 +325,12 @@ func (a *Analyzer) Analyze(ctx context.Context, n ast.Node, query string, migrat
 }
 
 func (a *Analyzer) Close(_ context.Context) error {
-	if a.pool != nil {
-		a.pool.Close()
+	a.poolMu.Lock()
+	pool := a.pool
+	a.pool = nil
+	a.poolMu.Unlock()
+	if pool != nil {
+		pool.Close()
 	}
 	return nil
 }
